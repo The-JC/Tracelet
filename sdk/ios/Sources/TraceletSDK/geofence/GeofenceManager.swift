@@ -357,6 +357,7 @@ public final class GeofenceManager: NSObject, CLLocationManagerDelegate {
         }
         geofenceEvaluator.clear()
         for region in locationManager.monitoredRegions {
+            if region.identifier == LocationEngine.stationaryExitRegionIdentifier { continue }
             locationManager.stopMonitoring(for: region)
         }
         return true
@@ -819,6 +820,7 @@ public final class GeofenceManager: NSObject, CLLocationManagerDelegate {
 
     public func destroy() {
         for region in locationManager.monitoredRegions {
+            if region.identifier == LocationEngine.stationaryExitRegionIdentifier { continue }
             locationManager.stopMonitoring(for: region)
         }
         insideGeofenceIds.removeAll()
@@ -881,11 +883,13 @@ public final class GeofenceManager: NSObject, CLLocationManagerDelegate {
     // MARK: - CLLocationManagerDelegate — Geofence events
 
     public func locationManager(_ manager: CLLocationManager, didEnterRegion region: CLRegion) {
+        guard region.identifier != LocationEngine.stationaryExitRegionIdentifier else { return }
         guard let circular = region as? CLCircularRegion else { return }
         handleTransition(region: circular, action: "ENTER")
     }
 
     public func locationManager(_ manager: CLLocationManager, didExitRegion region: CLRegion) {
+        guard region.identifier != LocationEngine.stationaryExitRegionIdentifier else { return }
         guard let circular = region as? CLCircularRegion else { return }
         handleTransition(region: circular, action: "EXIT")
 
@@ -896,6 +900,7 @@ public final class GeofenceManager: NSObject, CLLocationManagerDelegate {
     }
 
     public func locationManager(_ manager: CLLocationManager, didDetermineState state: CLRegionState, for region: CLRegion) {
+        guard region.identifier != LocationEngine.stationaryExitRegionIdentifier else { return }
         guard let circular = region as? CLCircularRegion else { return }
         if state == .inside && configManager.getGeofenceInitialTriggerEntry() {
             handleTransition(region: circular, action: "ENTER")
@@ -903,6 +908,7 @@ public final class GeofenceManager: NSObject, CLLocationManagerDelegate {
     }
 
     public func locationManager(_ manager: CLLocationManager, monitoringDidFailFor region: CLRegion?, withError error: Error) {
+        if region?.identifier == LocationEngine.stationaryExitRegionIdentifier { return }
         TraceletLog.error("[Tracelet] Geofence monitoring failed for \(region?.identifier ?? "unknown"): \(error.localizedDescription)")
     }
 

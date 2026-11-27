@@ -149,6 +149,10 @@ let package = Package(
                 // total. Without it the next accepted fix re-added the whole
                 // span since the previous one, so a reset survived one fix.
                 "LocationProcessorOdometerAnchorTests.swift",
+                // Dynamic stationary exit geofence, CLVisit departure wake,
+                // stationary periodic config getters, cold-start derived speed,
+                // and UIApplication.LaunchOptionsKey.location detection.
+                "StationaryExitFenceTests.swift",
             ]
         ),
     ]

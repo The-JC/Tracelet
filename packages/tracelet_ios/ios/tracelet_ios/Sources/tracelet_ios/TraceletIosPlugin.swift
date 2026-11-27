@@ -185,7 +185,7 @@ public class TraceletIosPlugin: NSObject, FlutterPlugin, DartSyncInterceptor {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [AnyHashable: Any]? = nil
     ) -> Bool {
-        let launchedForLocation = (launchOptions?[UIApplication.LaunchOptionsKey.location] as? Bool) == true
+        let launchedForLocation = TraceletSdk.isLocationLaunch(launchOptions)
         TraceletSdk.shared.logger.debug("didFinishLaunchingWithOptions: launchedForLocation=\(launchedForLocation)")
         if launchedForLocation {
             TraceletSdk.shared.logger.debug("Killed-state relaunch detected — calling autoResumeTracking()")

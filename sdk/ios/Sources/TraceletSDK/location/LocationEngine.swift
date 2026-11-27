@@ -150,6 +150,77 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
     /// Used by the plugin to trigger HTTP auto-sync.
     public var onLocationPersisted: (() -> Void)?
 
+    // MARK: - Stationary exit geofence & CLVisit wake-ups
+
+    /// Reserved region identifier for the SDK's dynamic stationary exit geofence.
+    ///
+    /// CoreLocation shares `monitoredRegions` across all `CLLocationManager`
+    /// instances in the same app. `GeofenceManager` explicitly ignores this
+    /// identifier so the internal stationary wake-up fence is never surfaced as
+    /// a user geofence event or cleared by `removeGeofences()`.
+    public static let stationaryExitRegionIdentifier = "com.tracelet.stationary.exit"
+
+    /// Minimum radius (meters) for the OS-monitored stationary exit fence.
+    ///
+    /// Below ~150 m CoreLocation region monitoring relies on cell/Wi-Fi
+    /// boundaries that often cannot resolve an exit reliably while suspended.
+    public static let stationaryExitMinRadiusMeters: Double = 150.0
+
+    /// Minimum center shift (meters) before re-registering an already-armed
+    /// stationary exit fence, avoiding CoreLocation churn across stationary fixes.
+    private static let stationaryExitReanchorDistanceMeters: Double = 25.0
+
+    /// iOS system-wide limit on simultaneously monitored regions per app.
+    private static let maxSystemMonitoredRegions = 20
+
+    /// Called when the OS reports an exit from the stationary exit geofence or
+    /// a `CLVisit` departure while parked, indicating the device has moved and
+    /// continuous tracking should resume.
+    public var onStationaryExitDetected: ((_ source: String, _ coordinate: CLLocationCoordinate2D?) -> Void)?
+
+    /// Test seam for `CLLocationManager.isMonitoringAvailable(for: CLCircularRegion.self)`.
+    internal var regionMonitoringAvailable: () -> Bool = {
+        CLLocationManager.isMonitoringAvailable(for: CLCircularRegion.self)
+    }
+
+    /// Currently armed stationary exit region, if any.
+    public private(set) var armedStationaryExitRegion: CLCircularRegion?
+
+    /// Whether `startMonitoringVisits()` is currently active on `locationManager`.
+    private var isMonitoringVisits = false
+
+    /// Whether periodic one-shot tracking was entered from a stationary park
+    /// (`switchToStationaryPeriodic`) rather than standalone `startPeriodic()`.
+    private var isStationaryPeriodicMode = false
+
+    /// Effective periodic interval (seconds) for the active periodic posture.
+    internal var activePeriodicInterval: Int {
+        isStationaryPeriodicMode
+            ? configManager.getStationaryPeriodicInterval()
+            : configManager.getPeriodicLocationInterval()
+    }
+
+    /// Effective periodic accuracy index for the active periodic posture.
+    internal var activePeriodicDesiredAccuracy: Int {
+        isStationaryPeriodicMode
+            ? configManager.getStationaryPeriodicAccuracy()
+            : configManager.getPeriodicDesiredAccuracy()
+    }
+
+    /// Computes the OS-monitored radius for the stationary exit geofence: at
+    /// least `stationaryExitMinRadiusMeters`, and clamped to `maximumDistance`
+    /// when positive and finite.
+    public static func stationaryExitRadius(
+        configuredRadius: Double,
+        maximumDistance: CLLocationDistance
+    ) -> CLLocationDistance {
+        let base = max(configuredRadius.isFinite ? configuredRadius : 0.0, stationaryExitMinRadiusMeters)
+        if maximumDistance > 0 && maximumDistance.isFinite {
+            return min(base, maximumDistance)
+        }
+        return base
+    }
+
     /// Whether a mock location warning has already been fired for this session.
     private var mockLocationWarningFired = false
 
@@ -479,6 +550,8 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         // A pending anchor is superseded by the stream this starts; the flag
         // must not survive onto the stream's first fix (#385).
         startupFixPending = false
+        isStationaryPeriodicMode = false
+        disarmStationaryExitFence()
 
         // The stall clock starts now, not at the first accepted fix: a session
         // that never accepts one at all is exactly the case worth announcing
@@ -517,6 +590,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         // an unclosed interval — a start with no stop, which is exactly the shape
         // of the session #409 is about.
         if !skipContinuousGps {
+            startVisitMonitoringIfAuthorized()
             locationManager.startUpdatingLocation()
             startGpsLossTimer()
             announceContinuousStart(resuming: false)
@@ -562,6 +636,9 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         // with it: it belongs to the session that took the anchor.
         startupFixPending = false
         forceAcceptNextFilteredLocation = false
+        isStationaryPeriodicMode = false
+        disarmStationaryExitFence()
+        stopVisitMonitoringIfActive()
         guard isTracking else { return }
         isTracking = false
         isPeriodicTracking = false
@@ -624,13 +701,14 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
     /// or rely on `BGAppRefreshTask` as a supplementary wakeup mechanism.
     public func startPeriodic() {
         guard !isPeriodicTracking else { return }
+        isStationaryPeriodicMode = false
         isPeriodicTracking = true
         isTracking = true // so delegate callbacks are processed
         isContinuousStreaming = false
         cancelSilenceWatchdog()
 
-        let interval = configManager.getPeriodicLocationInterval()
-        TraceletLog.debug(String(format: "[Tracelet] startPeriodic: interval=%ds, accuracy=%d", interval, configManager.getPeriodicDesiredAccuracy()))
+        let interval = activePeriodicInterval
+        TraceletLog.debug(String(format: "[Tracelet] startPeriodic: interval=%ds, accuracy=%d", interval, activePeriodicDesiredAccuracy))
 
         configureLocationManagerForPeriodic()
         checkReducedAccuracy()
@@ -648,8 +726,10 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
     /// Stops periodic one-shot tracking.
     public func stopPeriodic() {
         guard isPeriodicTracking else { return }
+        isStationaryPeriodicMode = false
         isPeriodicTracking = false
         isTracking = false
+        disarmStationaryExitFence()
         locationManager.stopUpdatingLocation()
         locationManager.stopMonitoringSignificantLocationChanges()
         stopPeriodicTimer()
@@ -657,6 +737,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         // compute distance from a stale position.
         stateManager.lastPeriodicLatitude = .nan
         stateManager.lastPeriodicLongitude = .nan
+        stateManager.lastPeriodicTime = 0
     }
 
     // MARK: - Speed-Mode Atomic Switching
@@ -668,8 +749,8 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
     /// Switch from continuous to stationary periodic one-shot tracking.
     ///
     /// Stops continuous `startUpdatingLocation()` and starts the periodic
-    /// timer. Significant-location-change monitoring and background sessions
-    /// remain active.
+    /// timer. Significant-location-change monitoring, stationary exit geofence,
+    /// `CLVisit` monitoring, and background sessions remain active.
     public func switchToStationaryPeriodic() {
         TraceletLog.debug("[Tracelet] switchToStationaryPeriodic: stopping continuous, starting periodic timer")
         announceContinuousStop(becoming: "stationary periodic")
@@ -677,34 +758,45 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         cancelGpsLossTimer()
         deactivateDeadReckoning()
 
+        isStationaryPeriodicMode = true
         isPeriodicTracking = true
         // isTracking stays true so delegate callbacks are processed
+        locationManager.startMonitoringSignificantLocationChanges()
+        startVisitMonitoringIfAuthorized()
+        _ = armStationaryExitFence()
         configureLocationManagerForPeriodic()
         startPeriodicTimer()
     }
 
     /// Switch from continuous to stationary geofence-only mode.
     ///
-    /// Stops continuous `startUpdatingLocation()` but leaves region monitoring
-    /// active. Background sessions remain active.
+    /// Stops continuous `startUpdatingLocation()` but leaves region monitoring,
+    /// stationary exit geofence, and `CLVisit` monitoring active. Background
+    /// sessions remain active.
     public func switchToStationaryGeofences() {
         TraceletLog.debug("[Tracelet] switchToStationaryGeofences: stopping continuous, geofences remain active")
         announceContinuousStop(becoming: "stationary geofences")
         locationManager.stopUpdatingLocation()
         cancelGpsLossTimer()
         deactivateDeadReckoning()
+        isStationaryPeriodicMode = false
+        locationManager.startMonitoringSignificantLocationChanges()
+        startVisitMonitoringIfAuthorized()
+        _ = armStationaryExitFence()
         // Region monitoring (geofences) is managed by GeofenceManager and
         // remains active. isTracking stays true for delegate callbacks.
     }
 
     /// Switch from stationary (periodic or geofences) back to continuous tracking.
     ///
-    /// Stops the periodic timer and resumes `startUpdatingLocation()`.
-    /// Background sessions remain active.
+    /// Stops the periodic timer, disarms the stationary exit geofence, and
+    /// resumes `startUpdatingLocation()`. Background sessions remain active.
     public func switchToContinuous() {
         TraceletLog.debug("[Tracelet] switchToContinuous: stopping periodic, resuming continuous")
         stopPeriodicTimer()
+        isStationaryPeriodicMode = false
         isPeriodicTracking = false
+        disarmStationaryExitFence()
 
         // #261: in significant-changes-only mode we must NOT start continuous
         // GPS. startUpdatingLocation() (with allowsBackgroundLocationUpdates)
@@ -719,10 +811,112 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
             return
         }
 
+        startVisitMonitoringIfAuthorized()
         configureLocationManager()
         announceContinuousStart(resuming: true)
         locationManager.startUpdatingLocation()
         startGpsLossTimer()
+    }
+
+    // MARK: - Stationary exit geofence & visits
+
+    /// Arms a CoreLocation exit geofence around the device's stationary anchor
+    /// so iOS wakes or relaunches a suspended/terminated app when the user
+    /// leaves the stop (~150–200 m instead of waiting 500–1,000 m for cell-tower
+    /// significant-location changes).
+    @discardableResult
+    public func armStationaryExitFence(at explicitLocation: CLLocation? = nil) -> Bool {
+        guard !configManager.getUseSignificantChangesOnly() else { return false }
+        guard regionMonitoringAvailable() else { return false }
+
+        let authStatus: CLAuthorizationStatus
+        if #available(iOS 14.0, *) {
+            authStatus = locationManager.authorizationStatus
+        } else {
+            authStatus = CLLocationManager.authorizationStatus()
+        }
+        guard authStatus == .authorizedAlways else { return false }
+
+        startVisitMonitoringIfAuthorized()
+
+        guard let anchor = explicitLocation ?? lastGpsLocation ?? lastLocation ?? locationManager.location else {
+            return false
+        }
+        let coord = anchor.coordinate
+        guard CLLocationCoordinate2DIsValid(coord),
+              !(abs(coord.latitude) < 0.0001 && abs(coord.longitude) < 0.0001) else {
+            return false
+        }
+
+        let radius = Self.stationaryExitRadius(
+            configuredRadius: configManager.getStationaryRadius(),
+            maximumDistance: locationManager.maximumRegionMonitoringDistance
+        )
+
+        let monitored = locationManager.monitoredRegions
+        let existingRegion = monitored.first { $0.identifier == Self.stationaryExitRegionIdentifier } as? CLCircularRegion
+            ?? armedStationaryExitRegion
+
+        if let existing = existingRegion {
+            let existingLoc = CLLocation(latitude: existing.center.latitude, longitude: existing.center.longitude)
+            let newLoc = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
+            if newLoc.distance(from: existingLoc) < Self.stationaryExitReanchorDistanceMeters,
+               abs(existing.radius - radius) < 1.0 {
+                armedStationaryExitRegion = existing
+                return true
+            }
+        } else if monitored.count >= Self.maxSystemMonitoredRegions {
+            TraceletLog.lifecycle(
+                "stationary exit fence: skipped — all \(Self.maxSystemMonitoredRegions) CoreLocation region slots are in use")
+            return false
+        }
+
+        let region = CLCircularRegion(
+            center: coord,
+            radius: radius,
+            identifier: Self.stationaryExitRegionIdentifier
+        )
+        region.notifyOnEntry = false
+        region.notifyOnExit = true
+
+        armedStationaryExitRegion = region
+        locationManager.startMonitoring(for: region)
+        TraceletLog.lifecycle(
+            String(format: "stationary exit fence: armed radius=%.0fm (accuracy=%.1fm)",
+                   radius, anchor.horizontalAccuracy))
+        return true
+    }
+
+    /// Removes the dynamic stationary exit geofence from CoreLocation.
+    public func disarmStationaryExitFence() {
+        var stopped = false
+        for region in locationManager.monitoredRegions where region.identifier == Self.stationaryExitRegionIdentifier {
+            locationManager.stopMonitoring(for: region)
+            stopped = true
+        }
+        if let armed = armedStationaryExitRegion, !stopped {
+            locationManager.stopMonitoring(for: armed)
+        }
+        armedStationaryExitRegion = nil
+    }
+
+    private func startVisitMonitoringIfAuthorized() {
+        guard !isMonitoringVisits else { return }
+        let authStatus: CLAuthorizationStatus
+        if #available(iOS 14.0, *) {
+            authStatus = locationManager.authorizationStatus
+        } else {
+            authStatus = CLLocationManager.authorizationStatus()
+        }
+        guard authStatus == .authorizedAlways else { return }
+        isMonitoringVisits = true
+        locationManager.startMonitoringVisits()
+    }
+
+    private func stopVisitMonitoringIfActive() {
+        guard isMonitoringVisits else { return }
+        isMonitoringVisits = false
+        locationManager.stopMonitoringVisits()
     }
 
     /// Records the end of the continuous stream on the always-on channel, if it
@@ -771,7 +965,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         locationManager.showsBackgroundLocationIndicator = false
         locationManager.pausesLocationUpdatesAutomatically = false
 
-        let accuracy = configManager.getPeriodicDesiredAccuracy()
+        let accuracy = activePeriodicDesiredAccuracy
         switch accuracy {
         case 0: locationManager.desiredAccuracy = kCLLocationAccuracyBest
         case 1: locationManager.desiredAccuracy = kCLLocationAccuracyHundredMeters
@@ -788,7 +982,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
     /// Starts the periodic timer that triggers one-shot location fixes.
     private func startPeriodicTimer() {
         stopPeriodicTimer()
-        let interval = TimeInterval(configManager.getPeriodicLocationInterval())
+        let interval = TimeInterval(activePeriodicInterval)
 
         // Fire immediately for the first fix
         performPeriodicFix()
@@ -821,7 +1015,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         guard isPeriodicTracking else { return }
         guard periodicTimer == nil || !(periodicTimer?.isValid ?? false) else { return }
         TraceletLog.debug("[Tracelet] Restarting periodic timer (was invalidated/nil)")
-        let interval = TimeInterval(configManager.getPeriodicLocationInterval())
+        let interval = TimeInterval(activePeriodicInterval)
         let timer = Timer.scheduledTimer(
             withTimeInterval: interval,
             repeats: true
@@ -857,7 +1051,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         // window (no double-dispatch) and restoreAfterSampling() puts the
         // low-power periodic configuration back. Non-best accuracy keeps the
         // cheaper single-shot path below.
-        if configManager.getPeriodicDesiredAccuracy() == 0 {
+        if activePeriodicDesiredAccuracy == 0 {
             // Don't start a second window on top of an in-flight one (only
             // possible if the periodic interval is shorter than locationTimeout).
             guard sampleState == nil else {
@@ -1450,6 +1644,15 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
             }
         } else {
             stop()
+            // In an active session (e.g. `.activity` motion mode), parking
+            // stationary must still leave OS-level wake-ups armed so iOS can
+            // wake or relaunch a suspended/terminated app when the user leaves
+            // the stop.
+            if stateManager.enabled && stateManager.sessionTrackingMode == .continuous {
+                locationManager.startMonitoringSignificantLocationChanges()
+                startVisitMonitoringIfAuthorized()
+                _ = armStationaryExitFence()
+            }
         }
         // Dispatch motionChange event (consistent with Android)
         let locationMap: [String: Any]
@@ -1713,14 +1916,32 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
                 computedSpeed = 0.0
             }
         } else if isPeriodicTracking {
-            // Fallback: when the app was killed and relaunched by
-            // BGAppRefreshTask, lastLocation is nil. Use persisted periodic
-            // coordinates so the odometer isn't lost across restarts.
+            // Fallback: when the app was killed and relaunched (e.g. by
+            // significant-location-change or BGAppRefreshTask), lastLocation
+            // is nil. Use persisted periodic coordinates + timestamp so both
+            // the odometer and derived speed survive restarts — preventing a
+            // cold one-shot fix with speed == -1 from feeding 0.0 m/s to
+            // SpeedMotionManager while the user is actually moving.
             let lastLat = stateManager.lastPeriodicLatitude
             let lastLng = stateManager.lastPeriodicLongitude
             if !lastLat.isNaN && !lastLng.isNaN {
                 let lastCL = CLLocation(latitude: lastLat, longitude: lastLng)
                 distance = location.distance(from: lastCL)
+                let lastTime = stateManager.lastPeriodicTime
+                if lastTime > 0 {
+                    let timeDelta = location.timestamp.timeIntervalSince1970 - lastTime
+                    if distance > 0 && timeDelta > 0 {
+                        computedSpeed = distance / timeDelta
+                        let maxImplied = Double(configManager.getMaxImpliedSpeed())
+                        if maxImplied > 0 && computedSpeed > maxImplied {
+                            TraceletLog.debug(String(
+                                format: "[Tracelet] Discarding implausible cold-start derived speed %.2f m/s "
+                                    + "(%.2fm over %.3fs, max %.0f m/s) — reporting no speed",
+                                computedSpeed, distance, timeDelta, maxImplied))
+                            computedSpeed = 0.0
+                        }
+                    }
+                }
             }
         }
 
@@ -1913,10 +2134,12 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         // above declined it (#385).
         lastEffectiveSpeed = motionSpeed
 
-        // Persist last periodic coordinates for cross-restart odometer
+        // Persist last periodic coordinates + timestamp for cross-restart
+        // odometer and cold-launch derived speed.
         if isPeriodicTracking {
             stateManager.lastPeriodicLatitude = location.coordinate.latitude
             stateManager.lastPeriodicLongitude = location.coordinate.longitude
+            stateManager.lastPeriodicTime = location.timestamp.timeIntervalSince1970
         }
 
         lastLocation = location
@@ -1924,6 +2147,17 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
             lastGpsLocation = location
         }
         stateManager.lastLocationTime = Date().timeIntervalSince1970 * 1000
+
+        // If the session parked before a location was known (e.g. stationary
+        // start or cold relaunch), arm the stationary exit fence now that we
+        // have an anchor coordinate.
+        if !stateManager.isMoving,
+           stateManager.enabled,
+           stateManager.sessionTrackingMode == .continuous,
+           !isContinuousStreaming,
+           armedStationaryExitRegion == nil {
+            _ = armStationaryExitFence(at: location)
+        }
 
         // `motionSpeed` is identical to result.effectiveSpeed for every fix but
         // the anchor, which reports what was measured rather than what was
@@ -2112,6 +2346,43 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
 
         let providerState = buildProviderState()
         eventDispatcher.sendProviderChange(providerState)
+    }
+
+    public func locationManager(_ manager: CLLocationManager, didStartMonitoringFor region: CLRegion) {
+        guard region.identifier == Self.stationaryExitRegionIdentifier else { return }
+        // Confirm state right after registration: if the user already walked
+        // outside while the region was being armed, didDetermineState(.outside)
+        // wakes the session immediately.
+        manager.requestState(for: region)
+    }
+
+    public func locationManager(_ manager: CLLocationManager, didDetermineState state: CLRegionState, for region: CLRegion) {
+        guard region.identifier == Self.stationaryExitRegionIdentifier else { return }
+        guard state == .outside else { return }
+        disarmStationaryExitFence()
+        onStationaryExitDetected?("region_state_outside", nil)
+    }
+
+    public func locationManager(_ manager: CLLocationManager, didExitRegion region: CLRegion) {
+        guard region.identifier == Self.stationaryExitRegionIdentifier else { return }
+        disarmStationaryExitFence()
+        onStationaryExitDetected?("region_exit", nil)
+    }
+
+    public func locationManager(_ manager: CLLocationManager, monitoringDidFailFor region: CLRegion?, withError error: Error) {
+        guard region?.identifier == Self.stationaryExitRegionIdentifier else { return }
+        armedStationaryExitRegion = nil
+        TraceletLog.lifecycle(
+            "stationary exit fence: monitoring failed — \(error.localizedDescription)")
+    }
+
+    public func locationManager(_ manager: CLLocationManager, didVisit visit: CLVisit) {
+        // Only departures signal that the user left a stop; arrivals (where
+        // departureDate == .distantFuture) confirm the user is still parked.
+        guard visit.departureDate != .distantFuture else { return }
+        guard stateManager.enabled, !stateManager.isMoving else { return }
+        disarmStationaryExitFence()
+        onStationaryExitDetected?("visit_departure", visit.coordinate)
     }
 
     // MARK: - Multi-sample collection

@@ -363,6 +363,12 @@ public final class TraceletSdk {
     @objc private func handleDidEnterBackground() {
         TraceletLog.lifecycle(
             "app: moved to BACKGROUND — tracking must continue from here")
+        if stateManager != nil,
+           stateManager.enabled,
+           !stateManager.isMoving,
+           stateManager.sessionTrackingMode == .continuous {
+            _ = locationEngine?.armStationaryExitFence()
+        }
     }
 
     @objc private func handleWillEnterForeground() {
@@ -2823,6 +2829,9 @@ public final class TraceletSdk {
         locationEngine.motionChangeTransform = { [weak self] data in
             self?.recordTripTransition(data) ?? data
         }
+        locationEngine.onStationaryExitDetected = { [weak self] source, _ in
+            self?.handleStationaryExitDetected(source: source)
+        }
         locationEngine.registerSink(RustDatabaseSinkWrapper(sdk: self))
         locationEngine.registerSink(TelematicsSinkWrapper(sdk: self))
         if let syncSink = syncProvider as? LocationDataSink {
@@ -3022,6 +3031,45 @@ public final class TraceletSdk {
     private func backgroundActivitySessionIsWanted() -> Bool {
         configManager.getUseBackgroundActivitySession()
             || locationEngine.getAuthorizationStatus() == 2 // authorizedWhenInUse
+    }
+
+    /// Wakes a parked continuous session when CoreLocation reports an exit from
+    /// the stationary exit geofence or a `CLVisit` departure.
+    ///
+    /// Deliberately does not require `isReady`: killed-state relaunches run
+    /// through `autoResumeTracking()` without calling `ready()`, and an OS exit
+    /// event arriving right after launch must still wake the session.
+    internal func handleStationaryExitDetected(source: String) {
+        guard configManager != nil, stateManager != nil, locationEngine != nil else { return }
+        guard stateManager.enabled else { return }
+        guard !configManager.getUseSignificantChangesOnly() else { return }
+        guard stateManager.sessionTrackingMode == .continuous else { return }
+        guard !stateManager.isMoving || !locationEngine.isContinuousStreaming else { return }
+
+        TraceletLog.lifecycle(
+            "stationary exit fence: woke session (\(source)) — resuming continuous tracking")
+        locationEngine.forceAcceptNextFilteredLocation = true
+
+        let motionMode = configManager.getMotionDetectionMode()
+        switch motionMode {
+        case .smart:
+            speedMotionManager?.onManualPaceChange(isMoving: true)
+            motionDetector.onManualPaceChange(true)
+            smartMotionCoordinator.onManualPaceChange(isMoving: true)
+            if !locationEngine.isContinuousStreaming {
+                switchToContinuousForce()
+            }
+        case .speed:
+            if let smm = speedMotionManager {
+                smm.onManualPaceChange(isMoving: true)
+            } else {
+                switchToContinuousForce()
+            }
+        case .activity:
+            _ = locationEngine.changePace(true)
+            motionDetector.onManualPaceChange(true)
+            startBackgroundActivitySessionIfNeeded()
+        }
     }
 
     // MARK: - Private: Motion State
@@ -4055,6 +4103,10 @@ public final class TraceletSdk {
 
         TraceletLog.debug("[Tracelet] onAppWillTerminate: stopOnTerminate=false, ensuring significant location monitoring")
 
+        if !stateManager.isMoving && stateManager.sessionTrackingMode == .continuous {
+            _ = locationEngine?.armStationaryExitFence()
+        }
+
         // Create a standalone CLLocationManager that outlives the current
         // singleton teardown. By starting significant location monitoring
         // on a fresh manager, we guarantee iOS has an active registration
@@ -4080,11 +4132,41 @@ public final class TraceletSdk {
 
     // MARK: - Public: Auto-Resume from killed state
 
+    /// Returns `true` when `launchOptions` indicates iOS relaunched the app in
+    /// response to a CoreLocation event (significant location change, region
+    /// exit/entry, or visit).
+    ///
+    /// Apple documents `UIApplication.LaunchOptionsKey.location` as an
+    /// `NSNumber` wrapping a `Bool`; checking both `Bool` and `NSNumber` avoids
+    /// missing relaunches when UIKit bridges the value as `NSNumber(1)`.
+    public static func isLocationLaunch(_ launchOptions: [AnyHashable: Any]?) -> Bool {
+        #if canImport(UIKit)
+        guard let value = launchOptions?[UIApplication.LaunchOptionsKey.location] else {
+            return false
+        }
+        if let boolValue = value as? Bool {
+            return boolValue
+        }
+        if let numberValue = value as? NSNumber {
+            return numberValue.boolValue
+        }
+        return true
+        #else
+        return false
+        #endif
+    }
+
     /// Automatically resumes tracking after the app is relaunched from a
-    /// killed state by a significant location change.
+    /// killed state by a significant location change, stationary exit geofence,
+    /// or `CLVisit` departure.
     ///
     /// Call this from `application(_:didFinishLaunchingWithOptions:)` when
-    /// `LaunchOptionsKey.location` is present.
+    /// ``isLocationLaunch(_:)`` returns `true`. Note: apps using the modern
+    /// `UIScene` lifecycle (`UIApplicationSceneManifest` /
+    /// `FlutterImplicitEngineDelegate`) do not register Flutter plugins before
+    /// `didFinishLaunchingWithOptions` returns on a headless location launch,
+    /// so `AppDelegate` should call `TraceletSdk.shared.autoResumeTracking()`
+    /// directly when ``isLocationLaunch(_:)`` is `true`.
     public func autoResumeTracking() {
         TraceletLog.debug("[Tracelet] autoResumeTracking: starting")
         if configManager == nil {

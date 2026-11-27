@@ -92,6 +92,19 @@ public final class StateManager {
         }
     }
 
+    /// Unix timestamp (seconds) of the last periodic fix (for derived speed
+    /// computation across killed-state relaunches when `lastLocation` is nil).
+    public var lastPeriodicTime: Double {
+        get { defaults.double(forKey: prefix + "lastPeriodicTime") }
+        set {
+            if newValue <= 0 || newValue.isNaN {
+                defaults.removeObject(forKey: prefix + "lastPeriodicTime")
+            } else {
+                defaults.set(newValue, forKey: prefix + "lastPeriodicTime")
+            }
+        }
+    }
+
     public var speedMotionState: Int? {
         get {
             let key = prefix + "speedMotionState"
@@ -141,6 +154,7 @@ public final class StateManager {
         lastLocationTime = 0
         lastPeriodicLatitude = .nan
         lastPeriodicLongitude = .nan
+        lastPeriodicTime = 0
     }
 
     public func toMap(_ config: [String: Any]?) -> [String: Any] {

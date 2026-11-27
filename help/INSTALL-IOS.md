@@ -198,9 +198,13 @@ When Tracelet tracks location in the background, iOS shows the blue location ind
 
 ---
 
-## 7. Significant Location Changes
+## 7. Stationary Exit Geofence, Visits & Significant Location Changes
 
-When the device is stationary and Tracelet enters its low-power mode, it uses `startMonitoringSignificantLocationChanges()` instead of continuous GPS. This wakes the app for major position changes (~500m) using cell tower triangulation — near-zero battery impact.
+When the device is stationary and Tracelet enters its low-power mode, it combines three OS-managed wake-up signals that survive suspension and system termination with near-zero battery impact:
+
+1. **Dynamic stationary exit geofence** (`CLCircularRegion`, at least `150 m` or your configured `stationaryRadius`) — wakes or relaunches the app as soon as you leave the stop instead of waiting 500–1,000 m for a cell-tower handoff.
+2. **Visit monitoring** (`CLVisit`) — reports departures from prolonged stays as a secondary OS wake-up.
+3. **Significant location changes** (`startMonitoringSignificantLocationChanges()`) — coarse cell-tower fallback (~500 m+).
 
 ---
 
@@ -208,11 +212,34 @@ When the device is stationary and Tracelet enters its low-power mode, it uses `s
 
 iOS does not have a "boot completed" event like Android. However, Tracelet uses multiple mechanisms to resume tracking after the app is terminated:
 
-1. **Significant location changes** — iOS relaunches the app in the background when a significant location change occurs (~500m cell tower transition). Tracelet detects the `LaunchOptionsKey.location` flag and automatically restores the previous tracking mode (continuous, geofences, or periodic) from persisted state.
+1. **CoreLocation wake-ups** — iOS relaunches the app in the background when the stationary exit geofence exits, a `CLVisit` departure occurs, or a significant location change fires. Tracelet detects `UIApplication.LaunchOptionsKey.location` and automatically restores the previous tracking mode (continuous, geofences, or periodic) from persisted state.
 2. **BGTaskScheduler** — Scheduled background tasks can relaunch the app. In periodic mode, `BGAppRefreshTask` acts as a supplementary wake-up to trigger location fixes.
 3. **CLServiceSession** (iOS 18+) — Preserves location authorization across app suspension and termination, preventing authorization downgrades.
 
 > **Important:** Killed-state auto-resume requires **"Always" location permission**. With "While In Use" permission, tracking works while the app is in the foreground or briefly after backgrounding, but cannot survive termination.
+
+### UIScene / `FlutterImplicitEngineDelegate` Apps (Flutter 3.29+)
+
+Apps using `UIApplicationSceneManifest` (`UISceneDelegate`) do not register Flutter plugins before `didFinishLaunchingWithOptions` returns on a headless `.location` launch (when no UI scene is created). Call `TraceletSdk.shared.autoResumeTracking()` directly in `AppDelegate`:
+
+```swift
+import TraceletSDK
+
+override func application(
+    _ application: UIApplication,
+    didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
+) -> Bool {
+    if TraceletSdk.isLocationLaunch(launchOptions) {
+        TraceletSdk.shared.autoResumeTracking()
+    }
+    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+}
+
+override func applicationWillTerminate(_ application: UIApplication) {
+    TraceletSdk.shared.onAppWillTerminate()
+    super.applicationWillTerminate(application)
+}
+```
 
 ```dart
 await Tracelet.ready(Config.balanced().copyWith(
