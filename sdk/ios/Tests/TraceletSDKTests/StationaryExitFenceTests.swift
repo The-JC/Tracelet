@@ -257,17 +257,34 @@ final class StationaryExitFenceTests: XCTestCase {
         config.reset(nil)
         let events = RecordingGeofenceEventSender()
         let manager = GeofenceManager(configManager: config, eventSender: events)
+        let stub = ExitFenceStubLocationManager()
+        manager.locationManager = stub
+        stub.delegate = manager
+
         let stationaryRegion = CLCircularRegion(
             center: CLLocationCoordinate2D(latitude: 52.5200, longitude: 13.4050),
             radius: 150.0,
             identifier: LocationEngine.stationaryExitRegionIdentifier)
+        let hostAppRegion = CLCircularRegion(
+            center: CLLocationCoordinate2D(latitude: 52.5200, longitude: 13.4050),
+            radius: 200.0,
+            identifier: "host.app.custom_region")
+        stub.stubbedMonitoredRegions = [stationaryRegion, hostAppRegion]
 
-        manager.locationManager(CLLocationManager(), didEnterRegion: stationaryRegion)
-        manager.locationManager(CLLocationManager(), didExitRegion: stationaryRegion)
-        manager.locationManager(CLLocationManager(), didDetermineState: .inside, for: stationaryRegion)
+        manager.locationManager(stub, didEnterRegion: stationaryRegion)
+        manager.locationManager(stub, didExitRegion: stationaryRegion)
+        manager.locationManager(stub, didDetermineState: .inside, for: stationaryRegion)
+        manager.locationManager(stub, didEnterRegion: hostAppRegion)
+        manager.locationManager(stub, didExitRegion: hostAppRegion)
+        manager.locationManager(stub, didDetermineState: .inside, for: hostAppRegion)
 
         XCTAssertEqual(events.geofenceEventCount, 0,
-                       "GeofenceManager must never emit user geofence events for the internal stationary exit region")
+                       "GeofenceManager must never emit user geofence events for unmanaged regions")
+
+        manager.destroy()
+        _ = manager.removeGeofences()
+        XCTAssertTrue(stub.stopMonitoringCalls.isEmpty,
+                      "destroy() and removeGeofences() must never unregister internal or host-app regions")
     }
 
     // MARK: - Cold-start periodic derived speed
