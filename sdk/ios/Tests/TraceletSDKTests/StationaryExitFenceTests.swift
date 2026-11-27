@@ -317,6 +317,41 @@ final class StationaryExitFenceTests: XCTestCase {
         XCTAssertLessThan(speed, 2.5)
     }
 
+    func testIndoorJitterWithinHorizontalAccuracyDoesNotFabricateDerivedSpeed() {
+        let (engine, stub, _) = makeIsolatedEngine(configOverrides: [
+            "geo": ["maxImpliedSpeed": 80, "distanceFilter": 15.0] as [String: Any],
+            "motion": ["motionDetectionMode": 2] as [String: Any],
+        ])
+        var reportedSpeeds: [Double] = []
+        engine.speedSink = { reportedSpeeds.append($0) }
+        engine.start()
+
+        let t0 = Date()
+        let fix1 = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: 52.5200, longitude: 13.4050),
+            altitude: 0,
+            horizontalAccuracy: 35,
+            verticalAccuracy: 10,
+            course: -1,
+            speed: -1,
+            timestamp: t0)
+        // 27 m jump in 1 s, but combined horizontal accuracy is 35 + 55 = 90 m -> pure indoor drift.
+        let fix2 = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: 52.52024, longitude: 13.4050),
+            altitude: 0,
+            horizontalAccuracy: 55,
+            verticalAccuracy: 10,
+            course: -1,
+            speed: -1,
+            timestamp: t0.addingTimeInterval(1.0))
+
+        engine.locationManager(stub, didUpdateLocations: [fix1])
+        engine.locationManager(stub, didUpdateLocations: [fix2])
+
+        XCTAssertEqual(reportedSpeeds.last ?? -1, 0.0, accuracy: 0.001,
+                       "overlapping indoor uncertainty circles must not synthesize a high derived speed")
+    }
+
     // MARK: - Launch options detection
 
     func testIsLocationLaunchHandlesBoolNSNumberAndNil() {

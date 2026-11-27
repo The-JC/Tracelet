@@ -1887,33 +1887,50 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         // --- Compute speed from distance/time as fallback ---
         var computedSpeed: Double = 0.0
         var distance: Double = 0.0
+        var declinedUnreliableDerivedSpeed = false
 
         if let last = lastLocation {
             distance = location.distance(from: last)
             let timeDelta = location.timestamp.timeIntervalSince(last.timestamp)
-            computedSpeed = (distance > 0 && timeDelta > 0) ? distance / timeDelta : 0.0
 
-            // A derived speed is only as good as its time base, and `timeDelta > 0`
-            // is satisfied by one millisecond. A session start where CoreLocation
-            // flushes a cached fix alongside a fresh one divides a real distance by
-            // an almost-zero interval, which produced 10073 m/s from a phone on a
-            // desk — enough to wake the speed motion machine out of STATIONARY,
-            // since speedWakeConfirmCount is 1 by default (#342).
-            //
-            // `maxImpliedSpeed` already encodes what counts as credible movement;
-            // above it this is an artefact, not a measurement. Report *no* speed
-            // rather than a fabricated one. That is not #332 in reverse: this
-            // branch is only reached when the platform supplied no speed at all,
-            // so 0 is the pre-existing meaning of "unknown" rather than a value
-            // invented in place of a real reading. A genuinely moving device has a
-            // Doppler speed and never gets here.
-            let maxImplied = Double(configManager.getMaxImpliedSpeed())
-            if maxImplied > 0 && computedSpeed > maxImplied {
-                TraceletLog.debug(String(
-                    format: "[Tracelet] Discarding implausible derived speed %.2f m/s "
-                        + "(%.2fm over %.3fs, max %.0f m/s) — reporting no speed",
-                    computedSpeed, distance, timeDelta, maxImplied))
-                computedSpeed = 0.0
+            // Only derive speed when the two positions clear their combined
+            // horizontal accuracy radii over at least 1 second: indoor
+            // Wi-Fi/GPS drift often jumps 20-40 m in 1 s inside overlapping
+            // 40-90 m error circles, which previously fabricated 25+ m/s speeds
+            // and kept SmartMotionCoordinator stuck in MOVING indoors.
+            let minReliableDistance = max(location.horizontalAccuracy, 0.0)
+                + max(last.horizontalAccuracy, 0.0)
+            let clearsUncertainty = location.horizontalAccuracy > 0
+                && last.horizontalAccuracy > 0
+                && distance > minReliableDistance
+            if clearsUncertainty && timeDelta >= 1.0 {
+                computedSpeed = distance / timeDelta
+
+                // A derived speed is only as good as its time base, and `timeDelta > 0`
+                // is satisfied by one millisecond. A session start where CoreLocation
+                // flushes a cached fix alongside a fresh one divides a real distance by
+                // an almost-zero interval, which produced 10073 m/s from a phone on a
+                // desk — enough to wake the speed motion machine out of STATIONARY,
+                // since speedWakeConfirmCount is 1 by default (#342).
+                //
+                // `maxImpliedSpeed` already encodes what counts as credible movement;
+                // above it this is an artefact, not a measurement. Report *no* speed
+                // rather than a fabricated one. That is not #332 in reverse: this
+                // branch is only reached when the platform supplied no speed at all,
+                // so 0 is the pre-existing meaning of "unknown" rather than a value
+                // invented in place of a real reading. A genuinely moving device has a
+                // Doppler speed and never gets here.
+                let maxImplied = Double(configManager.getMaxImpliedSpeed())
+                if maxImplied > 0 && computedSpeed > maxImplied {
+                    TraceletLog.debug(String(
+                        format: "[Tracelet] Discarding implausible derived speed %.2f m/s "
+                            + "(%.2fm over %.3fs, max %.0f m/s) — reporting no speed",
+                        computedSpeed, distance, timeDelta, maxImplied))
+                    computedSpeed = 0.0
+                    declinedUnreliableDerivedSpeed = true
+                }
+            } else {
+                declinedUnreliableDerivedSpeed = true
             }
         } else if isPeriodicTracking {
             // Fallback: when the app was killed and relaunched (e.g. by
@@ -1954,7 +1971,13 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         // inside `maxImpliedSpeed` (80 m/s), so nothing discards it. A Doppler
         // reading is a real measurement and is kept; the derivation is dropped,
         // for this one fix only, which is what "no speed" already means here.
-        let effectiveSpeed = (location.speed > 0)
+        let hasMeasuredDopplerSpeed: Bool
+        if #available(iOS 13.4, *) {
+            hasMeasuredDopplerSpeed = location.speed >= 0 && location.speedAccuracy >= 0
+        } else {
+            hasMeasuredDopplerSpeed = location.speed > 0
+        }
+        let effectiveSpeed = (location.speed > 0 || hasMeasuredDopplerSpeed)
             ? location.speed
             : (isStartupFix ? 0.0 : computedSpeed)
 
@@ -2028,7 +2051,10 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         // the anchor — 8 m/s is well above `speedMovingThreshold` (1.5 m/s) —
         // which is the silent override of a committed pace #344 exists to
         // prevent (#385).
-        let motionSpeed = isStartupFix ? effectiveSpeed : result.effectiveSpeed
+        let keepSwiftSpeed = isStartupFix
+            || (hasMeasuredDopplerSpeed && location.speed == 0)
+            || (declinedUnreliableDerivedSpeed && location.speed <= 0)
+        let motionSpeed = keepSwiftSpeed ? effectiveSpeed : result.effectiveSpeed
         // Only a *current* fix may tell the pace machine how fast we are going.
         //
         // Core Location delivers a cached fix as soon as updates restart, and
