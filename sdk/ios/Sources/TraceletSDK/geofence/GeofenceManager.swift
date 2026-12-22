@@ -1034,7 +1034,11 @@ public final class GeofenceManager: NSObject, CLLocationManagerDelegate {
     /// the platform maximum (20 for iOS).
     private func resolveMaxMonitored() -> Int {
         let configured = configManager.getMaxMonitoredGeofences()
-        return configured > 0 ? min(configured, GeofenceManager.maxRegions) : GeofenceManager.maxRegions
+        // The stationary exit fence shares CoreLocation's region slots.
+        let reserved = locationManager.monitoredRegions
+            .contains { $0.identifier == LocationEngine.stationaryExitRegionIdentifier } ? 1 : 0
+        let available = GeofenceManager.maxRegions - reserved
+        return configured > 0 ? min(configured, available) : available
     }
 
     private func mapToCoreGeofence(_ gf: [String: Any]) -> CoreGeofence {

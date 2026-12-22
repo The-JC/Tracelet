@@ -1,3 +1,9 @@
+## Unreleased
+
+**FEAT**: a parked continuous session arms a stationary exit geofence and watches visit departures, so iOS wakes it when the device leaves. The stationary poll now follows `stationaryPeriodicInterval` (default 120 s).
+
+**FIX**: `changePace` works after a killed-state relaunch; `stop()` also ends significant-change monitoring left on by a park; a speed that cannot be measured from coarse fixes is no longer reported as zero.
+
 ## 3.8.10 - 2026-11-12
 
 **FIX**: the pinned native SDK resumes the started strategy on `ready()`, `setConfig()` and killed-state relaunch in every motion mode; no Dart or plugin change ([#447](https://github.com/Ikolvi/Tracelet/issues/447), [#449](https://github.com/Ikolvi/Tracelet/issues/449)).

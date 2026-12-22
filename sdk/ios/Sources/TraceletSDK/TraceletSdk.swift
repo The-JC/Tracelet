@@ -131,6 +131,13 @@ public final class TraceletSdk {
     private var syncIntervalTimer: Timer?
     private var isReady = false
 
+    /// True once `autoResumeTracking()` has resumed a session without `ready()`.
+    private var isHeadlessResumed = false
+
+    /// Called when the stationary exit fence or a visit departure wakes a parked
+    /// session, so a host can record what woke it.
+    public var onStationaryWake: ((String) -> Void)?
+
     /// Running total of locations synced-and-pruned since the last
     /// `destroySyncedLocations()` call (#154).
     private let syncedLocationsLock = NSLock()
@@ -1449,7 +1456,9 @@ public final class TraceletSdk {
     /// - Returns: `true` if the pace was changed.
     @discardableResult
     public func changePace(_ isMoving: Bool) -> Bool {
-        guard isReady else { return false }
+        // A killed-state relaunch never calls ready(), yet the session it
+        // resumed must still accept a pace change.
+        guard isReady || (isHeadlessResumed && stateManager.enabled) else { return false }
         
         let motionMode = configManager.getMotionDetectionMode()
         if motionMode == .speed {
@@ -1459,6 +1468,11 @@ public final class TraceletSdk {
             speedMotionManager?.onManualPaceChange(isMoving: isMoving)
             motionDetector.onManualPaceChange(isMoving)
             smartMotionCoordinator.onManualPaceChange(isMoving: isMoving)
+            // The coordinator only switches when it thinks the posture changed,
+            // which after a parked resume it may not.
+            if isMoving && !locationEngine.isContinuousStreaming {
+                switchToContinuousForce()
+            }
             return true
         } else {
             let result = locationEngine.changePace(isMoving)
@@ -3049,6 +3063,7 @@ public final class TraceletSdk {
         TraceletLog.lifecycle(
             "stationary exit fence: woke session (\(source)) — resuming continuous tracking")
         locationEngine.forceAcceptNextFilteredLocation = true
+        onStationaryWake?(source)
 
         let motionMode = configManager.getMotionDetectionMode()
         switch motionMode {
@@ -4184,6 +4199,7 @@ public final class TraceletSdk {
             TraceletLog.debug("[Tracelet] autoResumeTracking: stopOnTerminate=true, aborting")
             TraceletLog.lifecycle(
                 "relaunch: declined to resume — stopOnTerminate=true")
+            locationEngine.stopVisitMonitoring()
             stateManager.enabled = false
             return
         }
@@ -4192,6 +4208,7 @@ public final class TraceletSdk {
             TraceletLog.debug("[Tracelet] autoResumeTracking: stateManager.enabled=false, aborting")
             TraceletLog.lifecycle(
                 "relaunch: declined to resume — tracking was stopped before termination")
+            locationEngine.stopVisitMonitoring()
             return
         }
 
@@ -4211,6 +4228,7 @@ public final class TraceletSdk {
         // The strategy, not the pace: a parked SPEED/SMART start() session has
         // trackingMode = .geofences, and resuming that relaunched it as a
         // standalone geofence session with no motion pipeline to wake it (#447).
+        isHeadlessResumed = true
         let trackingMode = stateManager.sessionTrackingMode
         TraceletLog.debug("[Tracelet] autoResumeTracking: trackingMode=\(trackingMode) (pace=\(stateManager.trackingMode)), resuming")
         // #318: the anchor entry for every killed-state investigation on iOS — it
@@ -4253,7 +4271,7 @@ public final class TraceletSdk {
             // Wire before start() so the high-accuracy geofence path requests
             // time-based delivery (distanceFilter=None) from the outset.
             wireGeofenceLocationCallbacks(includeTripWaypoints: true)
-            locationEngine.start()
+            locationEngine.start(keepStationaryFence: !stateManager.isMoving)
             let motionMode = configManager.getMotionDetectionMode()
             if motionMode == .speed {
                 startSpeedMotionManager(forceMoving: stateManager.isMoving, isResume: true)

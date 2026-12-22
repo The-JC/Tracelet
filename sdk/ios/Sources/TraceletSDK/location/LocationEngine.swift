@@ -528,7 +528,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
 
     // MARK: - Start / Stop
 
-    public func start() {
+    public func start(keepStationaryFence: Bool = false) {
         // Guard: require at least WhenInUse authorization before starting.
         // Dispatch a providerChange event so the app/Flutter UI can react
         // instead of silently doing nothing.
@@ -551,7 +551,10 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         // must not survive onto the stream's first fix (#385).
         startupFixPending = false
         isStationaryPeriodicMode = false
-        disarmStationaryExitFence()
+        if !keepStationaryFence {
+            disarmStationaryExitFence()
+        }
+        resetSpeedBaseline()
 
         // The stall clock starts now, not at the first accepted fix: a session
         // that never accepts one at all is exactly the case worth announcing
@@ -638,7 +641,11 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         forceAcceptNextFilteredLocation = false
         isStationaryPeriodicMode = false
         disarmStationaryExitFence()
-        stopVisitMonitoringIfActive()
+        stopVisitMonitoring()
+        // Before the guard: a park in `.activity` mode clears `isTracking` and
+        // leaves significant-change monitoring on, which a later stop() must end.
+        locationManager.stopMonitoringSignificantLocationChanges()
+        resetSpeedBaseline()
         guard isTracking else { return }
         isTracking = false
         isPeriodicTracking = false
@@ -839,7 +846,16 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
 
         startVisitMonitoringIfAuthorized()
 
-        guard let anchor = explicitLocation ?? lastGpsLocation ?? lastLocation ?? locationManager.location else {
+        let radius = Self.stationaryExitRadius(
+            configuredRadius: configManager.getStationaryRadius(),
+            maximumDistance: locationManager.maximumRegionMonitoringDistance
+        )
+        guard let anchor = explicitLocation
+            ?? [lastGpsLocation, lastLocation, locationManager.location]
+                .compactMap({ $0 })
+                .first(where: { Self.isUsableFenceAnchor($0, radius: radius) })
+        else {
+            TraceletLog.lifecycle("stationary exit fence: not armed — no recent, accurate fix")
             return false
         }
         let coord = anchor.coordinate
@@ -847,11 +863,6 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
               !(abs(coord.latitude) < 0.0001 && abs(coord.longitude) < 0.0001) else {
             return false
         }
-
-        let radius = Self.stationaryExitRadius(
-            configuredRadius: configManager.getStationaryRadius(),
-            maximumDistance: locationManager.maximumRegionMonitoringDistance
-        )
 
         let monitored = locationManager.monitoredRegions
         let existingRegion = monitored.first { $0.identifier == Self.stationaryExitRegionIdentifier } as? CLCircularRegion
@@ -863,6 +874,14 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
             if newLoc.distance(from: existingLoc) < Self.stationaryExitReanchorDistanceMeters,
                abs(existing.radius - radius) < 1.0 {
                 armedStationaryExitRegion = existing
+                return true
+            }
+            // A relaunch found us outside the fence that is still registered:
+            // its exit is pending, so ask for it instead of moving the fence.
+            if explicitLocation == nil, newLoc.distance(from: existingLoc) > existing.radius,
+               armedStationaryExitRegion == nil {
+                armedStationaryExitRegion = existing
+                locationManager.requestState(for: existing)
                 return true
             }
         } else if monitored.count >= Self.maxSystemMonitoredRegions {
@@ -885,6 +904,14 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
             String(format: "stationary exit fence: armed radius=%.0fm (accuracy=%.1fm)",
                    radius, anchor.horizontalAccuracy))
         return true
+    }
+
+    static let maximumFenceAnchorAge: TimeInterval = 600
+
+    static func isUsableFenceAnchor(_ location: CLLocation, radius: Double) -> Bool {
+        location.horizontalAccuracy > 0
+            && location.horizontalAccuracy <= radius
+            && -location.timestamp.timeIntervalSinceNow <= maximumFenceAnchorAge
     }
 
     /// Removes the dynamic stationary exit geofence from CoreLocation.
@@ -913,8 +940,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         locationManager.startMonitoringVisits()
     }
 
-    private func stopVisitMonitoringIfActive() {
-        guard isMonitoringVisits else { return }
+    func stopVisitMonitoring() {
         isMonitoringVisits = false
         locationManager.stopMonitoringVisits()
     }
@@ -1888,6 +1914,9 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         var computedSpeed: Double = 0.0
         var distance: Double = 0.0
         var declinedUnreliableDerivedSpeed = false
+        // Set when neither this pair of fixes nor the longer baseline can tell
+        // whether the device moved.
+        var speedIsUnknown = false
 
         if let last = lastLocation {
             distance = location.distance(from: last)
@@ -1928,9 +1957,19 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
                         computedSpeed, distance, timeDelta, maxImplied))
                     computedSpeed = 0.0
                     declinedUnreliableDerivedSpeed = true
+                    speedIsUnknown = true
                 }
             } else {
                 declinedUnreliableDerivedSpeed = true
+                switch speedOverBaseline(to: location) {
+                case .moving(let speed): computedSpeed = speed
+                case .still: computedSpeed = 0.0
+                case .unknown: speedIsUnknown = true
+                }
+            }
+            if clearsUncertainty {
+                speedBaseline = location
+                speedBaselineIsStill = false
             }
         } else if isPeriodicTracking {
             // Fallback: when the app was killed and relaunched (e.g. by
@@ -1947,7 +1986,9 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
                 let lastTime = stateManager.lastPeriodicTime
                 if lastTime > 0 {
                     let timeDelta = location.timestamp.timeIntervalSince1970 - lastTime
-                    if distance > 0 && timeDelta > 0 {
+                    // The persisted anchor has no accuracy, so assume it is as
+                    // uncertain as this fix.
+                    if distance > 2 * max(location.horizontalAccuracy, 0) && timeDelta > 0 {
                         computedSpeed = distance / timeDelta
                         let maxImplied = Double(configManager.getMaxImpliedSpeed())
                         if maxImplied > 0 && computedSpeed > maxImplied {
@@ -2055,6 +2096,10 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
             || (hasMeasuredDopplerSpeed && location.speed == 0)
             || (declinedUnreliableDerivedSpeed && location.speed <= 0)
         let motionSpeed = keepSwiftSpeed ? effectiveSpeed : result.effectiveSpeed
+        // The processor's own figure is derived from the same overlapping
+        // circles, so it cannot stand in for an unknown speed either.
+        let paceSpeedIsUnknown = speedIsUnknown && !hasMeasuredDopplerSpeed
+            && location.speed <= 0 && !isStartupFix
         // Only a *current* fix may tell the pace machine how fast we are going.
         //
         // Core Location delivers a cached fix as soon as updates restart, and
@@ -2078,7 +2123,9 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
                     staleFixesSincePace, motionSpeed))
                 staleFixesSincePace = 0
             }
-            speedSink?(motionSpeed)
+            if !paceSpeedIsUnknown {
+                speedSink?(motionSpeed)
+            }
         } else {
             staleFixesSincePace += 1
             // Once per run of stale fixes, not once per fix: the run is the
@@ -2406,9 +2453,56 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         // Only departures signal that the user left a stop; arrivals (where
         // departureDate == .distantFuture) confirm the user is still parked.
         guard visit.departureDate != .distantFuture else { return }
+        guard -visit.departureDate.timeIntervalSinceNow <= Self.maximumVisitDepartureAge else { return }
         guard stateManager.enabled, !stateManager.isMoving else { return }
         disarmStationaryExitFence()
         onStationaryExitDetected?("visit_departure", visit.coordinate)
+    }
+
+    // MARK: - Speed over a longer baseline
+
+    private enum BaselineSpeed {
+        case moving(Double), still, unknown
+    }
+
+    private static let minimumStillSeconds: TimeInterval = 60
+    static let maximumVisitDepartureAge: TimeInterval = 900
+
+    private var speedBaseline: CLLocation?
+    private var speedBaselineIsStill = false
+
+    private func resetSpeedBaseline() {
+        speedBaseline = nil
+        speedBaselineIsStill = false
+    }
+
+    /// For fixes too close together to compare: measures from an older fix.
+    /// Standing still is only claimed after a walk (1 m/s) would have left the
+    /// error circles, and never in under a minute.
+    private func speedOverBaseline(to location: CLLocation) -> BaselineSpeed {
+        guard location.horizontalAccuracy > 0 else { return .unknown }
+        guard let base = speedBaseline else {
+            speedBaseline = location
+            return .unknown
+        }
+        let elapsed = location.timestamp.timeIntervalSince(base.timestamp)
+        guard elapsed >= 1.0 else { return speedBaselineIsStill ? .still : .unknown }
+        let moved = location.distance(from: base)
+        if moved > location.horizontalAccuracy + base.horizontalAccuracy {
+            speedBaseline = location
+            speedBaselineIsStill = false
+            let speed = moved / elapsed
+            let maximum = Double(configManager.getMaxImpliedSpeed())
+            return maximum > 0 && speed > maximum ? .unknown : .moving(speed)
+        }
+        // Long enough that even a slow walk would have left the circles.
+        let stillAfter = max(Self.minimumStillSeconds,
+                             location.horizontalAccuracy + base.horizontalAccuracy)
+        if elapsed >= stillAfter {
+            speedBaseline = location
+            speedBaselineIsStill = true
+        }
+        return speedBaselineIsStill ? .still : .unknown
     }
 
     // MARK: - Multi-sample collection

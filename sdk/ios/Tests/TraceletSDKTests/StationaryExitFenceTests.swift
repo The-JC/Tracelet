@@ -352,6 +352,126 @@ final class StationaryExitFenceTests: XCTestCase {
                        "overlapping indoor uncertainty circles must not synthesize a high derived speed")
     }
 
+    // MARK: - Review regressions
+
+    func testStopEndsSignificantChangesLeftOnByActivityModePark() {
+        let (engine, stub, state) = makeIsolatedEngine(configOverrides: ["motion": ["motionDetectionMode": 0]])
+        state.enabled = true
+        state.sessionTrackingMode = .continuous
+        engine.start()
+        _ = engine.changePace(false)
+        let before = stub.stopSlcCount
+        state.enabled = false
+        engine.stop()
+        XCTAssertGreaterThan(stub.stopSlcCount, before)
+        XCTAssertGreaterThan(stub.stopVisitsCount, 0)
+    }
+
+    func testMovingTrainWithCoarseFixesNeverReportsZeroSpeed() {
+        for (accuracy, interval) in [(65.0, 1.0), (120.0, 5.0), (200.0, 10.0)] {
+            let (engine, stub, _) = makeIsolatedEngine(configOverrides: [:])
+            var speeds: [Double] = []
+            engine.speedSink = { speeds.append($0) }
+            let start = Date().addingTimeInterval(-9)
+            // 30 m/s north, delivered as if each fix were current.
+            for i in 0..<60 {
+                let fix = Self.fix(
+                    northMeters: 30.0 * interval * Double(i), accuracy: accuracy,
+                    at: start.addingTimeInterval(interval * Double(i)))
+                engine.locationManager(stub, didUpdateLocations: [fix])
+            }
+            XCTAssertFalse(speeds.isEmpty, "\(accuracy) m")
+            // The first fix of a session has nothing to compare with.
+            XCTAssertFalse(speeds.dropFirst().contains { $0 < 5 }, "\(accuracy) m: \(speeds)")
+        }
+    }
+
+    func testSlowWalkWithCoarseFixesIsNotReportedAsStill() {
+        let (engine, stub, _) = makeIsolatedEngine(configOverrides: [:])
+        var speeds: [Double] = []
+        engine.speedSink = { speeds.append($0) }
+        let start = Date().addingTimeInterval(-9)
+        for i in 0..<60 {
+            engine.locationManager(stub, didUpdateLocations: [
+                Self.fix(northMeters: 14.0 * Double(i), accuracy: 65,
+                         at: start.addingTimeInterval(10 * Double(i)))])
+        }
+        XCTAssertFalse(speeds.dropFirst().contains { $0 < 0.9 }, "\(speeds)")
+    }
+
+    func testAMinuteInsideTheErrorCirclesCountsAsStill() {
+        let (engine, stub, _) = makeIsolatedEngine(configOverrides: [:])
+        var speeds: [Double] = []
+        engine.speedSink = { speeds.append($0) }
+        let start = Date()
+        for second in stride(from: 0, through: 180, by: 10) {
+            let fix = Self.fix(
+                northMeters: second % 20 == 0 ? 0 : 27, accuracy: 45,
+                at: start.addingTimeInterval(Double(second)))
+            engine.locationManager(stub, didUpdateLocations: [fix])
+        }
+        XCTAssertEqual(speeds.last, 0)
+        XCTAssertFalse(speeds.contains { $0 > 0 }, "\(speeds)")
+    }
+
+    func testRelaunchOutsideTheRegisteredFenceAsksForItInsteadOfMovingIt() {
+        let (engine, stub, _) = makeIsolatedEngine(configOverrides: [:])
+        let old = CLCircularRegion(
+            center: CLLocationCoordinate2D(latitude: 52.52, longitude: 13.405),
+            radius: 150, identifier: LocationEngine.stationaryExitRegionIdentifier)
+        stub.stubbedMonitoredRegions = [old]
+        stub.stubbedLocation = Self.sampleLocation(lat: 52.53, lng: 13.405, speed: 0)
+        XCTAssertTrue(engine.armStationaryExitFence())
+        XCTAssertTrue(stub.startMonitoringCalls.isEmpty)
+        XCTAssertTrue(stub.stopMonitoringCalls.isEmpty)
+        XCTAssertEqual(stub.requestStateCalls.count, 1)
+    }
+
+    func testFenceIsNotArmedOnAnOldOrCoarseFix() {
+        let (engine, stub, _) = makeIsolatedEngine(configOverrides: [:])
+        stub.stubbedLocation = Self.sampleLocation(
+            lat: 52.52, lng: 13.405, speed: 0, timestamp: Date().addingTimeInterval(-3600))
+        XCTAssertFalse(engine.armStationaryExitFence())
+        stub.stubbedLocation = Self.fix(northMeters: 0, accuracy: 900, at: Date())
+        XCTAssertFalse(engine.armStationaryExitFence())
+        XCTAssertNil(engine.armedStationaryExitRegion)
+    }
+
+    func testChangePaceWorksAfterHeadlessAutoResume() {
+        let sdk = TraceletSdk.shared
+        let stub = sdk.locationEngine.locationManager as! ExitFenceStubLocationManager
+        stub.stubbedLocation = Self.sampleLocation(lat: 52.52, lng: 13.405, speed: 0)
+        _ = sdk.configManager.setConfig(smartPeriodicConfig)
+        sdk.stateManager.enabled = true
+        sdk.stateManager.sessionTrackingMode = .continuous
+        sdk.stateManager.trackingMode = .continuous
+        sdk.stateManager.isMoving = false
+        sdk.stateManager.speedMotionState = SpeedMotionManager.SpeedMotionState.stationary.rawValue
+        var wakes: [String] = []
+        sdk.onStationaryWake = { wakes.append($0) }
+        defer { sdk.onStationaryWake = nil }
+
+        sdk.autoResumeTracking()
+        XCTAssertFalse(sdk.isReadyState)
+        XCTAssertTrue(sdk.changePace(true))
+        XCTAssertTrue(sdk.stateManager.isMoving)
+        XCTAssertTrue(sdk.locationEngine.isContinuousStreaming)
+        XCTAssertTrue(wakes.isEmpty)
+    }
+
+    func testStaleVisitDepartureDoesNotWake() {
+        let sdk = TraceletSdk.shared
+        let stub = sdk.locationEngine.locationManager as! ExitFenceStubLocationManager
+        stub.stubbedLocation = Self.sampleLocation(lat: 52.52, lng: 13.405, speed: 0)
+        sdk.ready(config: smartPeriodicConfig)
+        sdk.start()
+        sdk.switchToStationaryPeriodicForce()
+        sdk.locationEngine.locationManager(stub, didVisit: StubVisit(
+            coordinate: CLLocationCoordinate2D(latitude: 52.52, longitude: 13.405),
+            departureDate: Date().addingTimeInterval(-3600)))
+        XCTAssertFalse(sdk.stateManager.isMoving)
+    }
+
     // MARK: - Launch options detection
 
     func testIsLocationLaunchHandlesBoolNSNumberAndNil() {
@@ -384,6 +504,13 @@ final class StationaryExitFenceTests: XCTestCase {
         engine.regionMonitoringAvailable = { true }
         stub.delegate = engine
         return (engine, stub, state)
+    }
+
+    private static func fix(northMeters: Double, accuracy: Double, at date: Date) -> CLLocation {
+        CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: 52.52 + northMeters / 111_320, longitude: 13.405),
+            altitude: 0, horizontalAccuracy: accuracy, verticalAccuracy: 10,
+            course: -1, speed: -1, timestamp: date)
     }
 
     private static func sampleLocation(
@@ -432,6 +559,7 @@ private final class ExitFenceStubLocationManager: CLLocationManager {
     var startVisitsCount = 0
     var stopVisitsCount = 0
     var startSlcCount = 0
+    var stopSlcCount = 0
 
     override var allowsBackgroundLocationUpdates: Bool {
         get { _allowsBackground }
@@ -447,7 +575,7 @@ private final class ExitFenceStubLocationManager: CLLocationManager {
     override func stopUpdatingLocation() {}
     override func requestLocation() {}
     override func startMonitoringSignificantLocationChanges() { startSlcCount += 1 }
-    override func stopMonitoringSignificantLocationChanges() {}
+    override func stopMonitoringSignificantLocationChanges() { stopSlcCount += 1 }
 
     override func startMonitoring(for region: CLRegion) {
         startMonitoringCalls.append(region)
